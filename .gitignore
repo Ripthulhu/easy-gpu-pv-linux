@@ -1,0 +1,6 @@
+# local staging / large binaries
+staging/
+template/
+*.vhdx
+*.iso
+*.tar.gz

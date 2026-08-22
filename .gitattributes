@@ -1,0 +1,6 @@
+# Shell scripts run in the Linux guest - must keep LF or bash fails with
+# "\r: command not found"
+*.sh   text eol=lf
+# PowerShell runs on Windows
+*.ps1  text eol=crlf
+*.md   text eol=lf
