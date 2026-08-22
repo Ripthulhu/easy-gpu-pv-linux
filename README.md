@@ -17,6 +17,13 @@ Easy-GPU-PV does this for Windows guests. This does it for Linux, without WSL.
 
 ## Instructions
 
+Run the PowerShell scripts **as administrator** — the Hyper-V cmdlets require it. If you
+downloaded a ZIP rather than cloning, Windows marks the files and blocks them:
+
+```powershell
+Get-ChildItem *.ps1 | Unblock-File
+```
+
 1. Clone this repo on the Hyper-V host. If you have no SSH key:
 
    ```powershell
@@ -32,8 +39,12 @@ Easy-GPU-PV does this for Windows guests. This does it for Linux, without WSL.
 3. Create the VM and attach a GPU partition:
 
    ```powershell
-   .\New-GpupVM.ps1 -Name gpu1 -MemoryGB 8 -CpuCount 8
+   .\New-GpupVM.ps1 -Name gpu1 -MemoryGB 8 -CpuCount 8 -SwitchName 'Default Switch'
    ```
+
+   `Default Switch` is NAT-only and does not exist on Windows Server; use an external
+   switch if you want the VM on your LAN. On a host with more than one partitionable GPU,
+   select it with `-GpuInstancePath` (see `Get-VMHostPartitionableGpu`).
 
 4. Find the guest's IP from your DHCP server, using the MAC from
    `Get-VMNetworkAdapter -VMName gpu1`.

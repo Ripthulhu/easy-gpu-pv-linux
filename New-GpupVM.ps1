@@ -14,7 +14,9 @@ param(
     [string] $SwitchName = 'Default Switch',
     [string] $Root       = 'C:\GPUP',
     [string] $BaseVhdx   = 'C:\GPUP\template\gpup-base.vhdx',
-    [string] $SeedIso    = 'C:\GPUP\template\gpup-seed.iso'
+    [string] $SeedIso    = 'C:\GPUP\template\gpup-seed.iso',
+    # Only needed on hosts with more than one partitionable GPU
+    [string] $GpuInstancePath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,7 +24,18 @@ function Say($m){ Write-Host "  $m" }
 
 Write-Host "`n[1/5] Preflight" -ForegroundColor Cyan
 
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw "Run this in an elevated PowerShell - the Hyper-V cmdlets require administrator."
+}
+
 if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "VM '$Name' already exists." }
+
+if (-not (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue)) {
+    $avail = (Get-VMSwitch | Select-Object -ExpandProperty Name) -join ', '
+    throw "No virtual switch named '$SwitchName'. Available: $avail`n" +
+          "       Pass one with -SwitchName. ('Default Switch' does not exist on Windows Server.)"
+}
 
 foreach ($f in @($BaseVhdx, $SeedIso)) {
     if (-not (Test-Path $f)) {
@@ -35,8 +48,17 @@ if ([IO.Path]::GetExtension($BaseVhdx) -ne '.vhdx') {
 try { Get-VHD $BaseVhdx -ErrorAction Stop | Out-Null }
 catch { throw "-BaseVhdx is not a readable VHDX: $($_.Exception.Message)" }
 
-$gpu = Get-VMHostPartitionableGpu | Select-Object -First 1
-if (-not $gpu) { throw "No partitionable GPU found." }
+$gpus = @(Get-VMHostPartitionableGpu)
+if (-not $gpus) { throw "No partitionable GPU found." }
+if ($GpuInstancePath) {
+    $gpu = $gpus | Where-Object Name -eq $GpuInstancePath | Select-Object -First 1
+    if (-not $gpu) { throw "No partitionable GPU matches -GpuInstancePath '$GpuInstancePath'." }
+} else {
+    if ($gpus.Count -gt 1) {
+        Write-Warning "$($gpus.Count) partitionable GPUs found; using the first. Select one with -GpuInstancePath."
+    }
+    $gpu = $gpus[0]
+}
 Say "GPU: $($gpu.Name.Split('#')[1])"
 
 # GPU-P pins guest memory, so commit headroom is what matters, not free RAM.
