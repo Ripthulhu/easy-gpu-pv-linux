@@ -3,17 +3,8 @@
   Keep GPU-P guests' driver userspace in sync with the host GPU driver.
 
 .DESCRIPTION
-  WSL never has this problem: it projects C:\Windows\System32\DriverStore\FileRepository
-  into the guest as a live read-only 9p mount (/usr/lib/wsl/drivers, ~983 folders), so a host
-  driver update is visible immediately with zero copying. That 9p channel is set up by the WSL
-  service and is NOT available to ordinary Hyper-V VMs, so we copy instead - and a copy goes
-  stale the moment the host driver updates.
-
-  Symptoms of drift: nvidia-smi reports a KMD/userspace version mismatch, or CUDA/NVENC start
-  failing after a Windows/NVIDIA update that the VM knows nothing about.
-
-  This script compares the host driver version against a stamp written into each guest and
-  re-stages only where they differ. Safe to run on a schedule; it is a no-op when in sync.
+  Compares the host GPU driver version against the stamp Stage-GpupFiles.ps1 wrote into each
+  guest, and re-stages only those that differ. No-op when in sync, so it is safe on a schedule.
 
 .EXAMPLE
   .\Sync-GpupDrivers.ps1                # check and fix any drifted VM
@@ -35,8 +26,7 @@ function Say($m){ Write-Host "  $m" }
 if ($Register) {
     $act = New-ScheduledTaskAction -Execute 'powershell.exe' `
               -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$Me`""
-    # Daily plus at boot. A driver update usually lands with a reboot, so the startup
-    # trigger catches it quickly without polling hard.
+    # Driver updates usually land with a reboot, so catch it at startup too
     $t1 = New-ScheduledTaskTrigger -Daily -At 04:20
     $t2 = New-ScheduledTaskTrigger -AtStartup
     $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopOnIdleEnd `
@@ -64,8 +54,7 @@ foreach ($vm in $vms) {
     Write-Host "`n$($vm.Name) [$($vm.State)]" -ForegroundColor Cyan
     if ($vm.State -ne 'Running') { Say "not running - skipped"; continue }
 
-    # KVP gives us the guest IP without touching DHCP or the router. Needs
-    # linux-cloud-tools-virtual-hwe-* and hv_utils in the guest.
+    # Needs hv-kvp-daemon in the guest (setup-gpup-guest.sh installs it)
     $ip = (Get-VMNetworkAdapter -VMName $vm.Name).IPAddresses |
               Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' -and $_ -notmatch '^169\.254' } |
               Select-Object -First 1
