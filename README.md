@@ -8,6 +8,12 @@ Working in the guest: **CUDA, NVENC/NVDEC, NVML, OpenGL 4.6, Vulkan 1.2**.
 
 Easy-GPU-PV does this for Windows guests. This does it for Linux, without WSL.
 
+## Scope
+
+These scripts build and configure a **fresh Ubuntu 24.04 VM**. That is the only path that is
+tested. Retrofitting an existing VM is not supported — too many variables (distro, kernel,
+init, prior driver state) to verify.
+
 ## Prerequisites
 
 - Windows 10 21H2 / Windows 11 / Server 2025, Hyper-V enabled
