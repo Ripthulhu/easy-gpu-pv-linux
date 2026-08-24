@@ -4,3 +4,7 @@ template/
 *.vhdx
 *.iso
 *.tar.gz
+
+# internal working notes, not part of the project
+REWRITE-PLAN.md
+*.tar.zst

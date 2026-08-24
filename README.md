@@ -6,20 +6,32 @@ the host.
 
 Working in the guest: **CUDA, NVENC/NVDEC, NVML, OpenGL 4.6, Vulkan 1.2**.
 
-Easy-GPU-PV does this for Windows guests. This does it for Linux, without WSL.
+Easy-GPU-PV does this for Windows guests. This does it for Linux.
+
+> **Work in progress.** Tested on one host against three distros. It works, but the
+> parameters and layout may still change, and one card is not much of a sample.
 
 ## Scope
 
-These scripts build and configure a **fresh Ubuntu 24.04 VM**. That is the only path that is
-tested. Retrofitting an existing VM is not supported — too many variables (distro, kernel,
-init, prior driver state) to verify.
+This gives a GPU partition to a **Linux VM you already have**. It does not create VMs and
+does not install operating systems.
+
+Ubuntu 24.04 and Debian 13 are tested and work without any flag.
+
+Arch works too, and is tested, but it is a rolling release — the kernel it was tested
+against is not the kernel you have, so it asks for `-Unsupported` as a speed bump. Any
+other distro is untried; `-Unsupported` proceeds anyway, reports welcome, fixes not
+promised.
+
+Tested on one host: Windows 11 26200, RTX 3080 Ti, driver 32.0.16.1088.
 
 ## Prerequisites
 
 - Windows 10 21H2 / Windows 11 / Server 2025, Hyper-V enabled
-- **WSL2 installed with working GPU support** — the guest GPU userspace is taken from it
 - An NVIDIA GPU supporting GPU-PV (check with `Get-VMHostPartitionableGpu`)
-- An SSH keypair with no passphrase
+- WSL installed on the host — `wsl --install --no-distribution` is enough. No distro
+  and no running VM; three libraries are taken from the WSL package itself
+- A Generation 2 Linux VM with SSH, and a keypair with no passphrase
 
 ## Instructions
 
@@ -30,127 +42,147 @@ downloaded a ZIP rather than cloning, Windows marks the files and blocks them:
 Get-ChildItem *.ps1 | Unblock-File
 ```
 
-1. Clone this repo on the Hyper-V host. If you have no SSH key:
-
-   ```powershell
-   ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\id_ed25519
-   ```
-
-2. Build the Ubuntu VHDX and cloud-init seed (uses WSL for the conversion):
-
-   ```powershell
-   .\Build-GpupImage.ps1 -SshPubKey $env:USERPROFILE\.ssh\id_ed25519.pub
-   ```
-
-3. Create the VM and attach a GPU partition:
-
-   ```powershell
-   .\New-GpupVM.ps1 -Name gpu1 -MemoryGB 8 -CpuCount 8 -SwitchName 'Default Switch'
-   ```
-
-   `Default Switch` is NAT-only and does not exist on Windows Server; use an external
-   switch if you want the VM on your LAN. On a host with more than one partitionable GPU,
-   select it with `-GpuInstancePath` (see `Get-VMHostPartitionableGpu`).
-
-4. Find the guest's IP from your DHCP server, using the MAC from
-   `Get-VMNetworkAdapter -VMName gpu1`.
-
-5. Copy the GPU userspace into the guest:
-
-   ```powershell
-   .\Stage-GpupFiles.ps1 -VmIp 192.168.1.50
-   ```
-
-6. Configure the guest:
-
-   ```bash
-   sudo ./setup-gpup-guest.sh --vulkan     # omit --vulkan to skip the Mesa build
-   ```
-
-   On a stock cloud image the kernel is too old; the script installs the HWE kernel and
-   asks you to reboot and re-run.
-
-7. Reboot and check:
-
-   ```bash
-   ./verify-gpup.sh
-   ```
-
-   Expect `9 passed`. Each check runs a real workload — a CUDA context, an NVENC encode,
-   an offscreen GL render, a Vulkan queue submit.
-
-## Reusing a configured VM as a template
-
-Clone a working VM instead of repeating steps 5–7:
-
-```bash
-sudo cloud-init clean --logs
-sudo rm -f /etc/ssh/ssh_host_*
-sudo truncate -s0 /etc/machine-id
-sudo fstrim -av && sudo poweroff
-```
+Shut the VM down, then:
 
 ```powershell
-Optimize-VHD -Path <copy of the vhdx> -Mode Full
-.\New-GpupVM.ps1 -Name gpu2 -BaseVhdx <that vhdx>
+.\Enable-GpupVM.ps1 -VMName gpu1 -User ubuntu
 ```
 
-Clones share the seed's hostname; set it per VM with `hostnamectl set-hostname`.
+That configures the host and the VM, attaches a GPU partition, builds a driver payload
+from the host's installed driver, installs it in the guest, reboots, and verifies. Roughly
+two minutes.
+
+Use `-WhatIf` first to see every change it would make and write nothing.
+
+The guest address comes from the host over Hyper-V KVP. Cloud images do not ship
+`hv-kvp-daemon`, so on those pass the address instead:
+
+```powershell
+.\Enable-GpupVM.ps1 -VMName gpu1 -User ubuntu -Ssh ubuntu@192.168.1.50
+```
+
+Check it again at any time from inside the guest:
+
+```bash
+sudo gpup-verify
+```
+
+Expect `10 passed` on Ubuntu and Debian, `11 passed` on Arch. Each check runs a real
+workload — a CUDA context, an NVENC encode, an offscreen GL render, a Vulkan queue submit.
+
+### It will refuse
+
+The script stops rather than changing anything it cannot safely reverse, and names the fix.
+Common ones:
+
+- **Secure Boot is on.** The dxgkrnl module is unsigned. Re-run with `-DisableSecureBoot`,
+  or sign it yourself. If the VM also has a vTPM the script refuses outright — changing
+  Secure Boot changes the PCRs a sealed LUKS key is bound to.
+- **The VM uses dynamic memory.** GPU-P cannot. Pass `-StaticMemoryGB <n>`.
+- **The VM has checkpoints.** `Add-VMGpuPartitionAdapter` fails with them present, and
+  removing them merges or discards guest data. Deal with them yourself.
+- **The guest kernel lacks `CONFIG_SYNC_FILE`.** Trimmed cloud kernels omit it and dxgkrnl
+  cannot link. On Debian that means the `-cloud` flavour; the fix is printed in full.
+
+Build prerequisites — `dkms`, a compiler, `git`, headers, and `linux-modules-extra` for
+`pci-hyperv` — are installed for you. Pass `-NoInstallDeps` to be refused instead.
+
+## Distros
+
+The payload and the installer are distro-neutral; what differs is packaging.
+
+| | Kernel | Flag | Notes |
+|---|---|---|---|
+| Ubuntu 24.04 | 6.8 GA | — | `pci-hyperv` needs `linux-modules-extra`; installed automatically |
+| Debian 13 | 6.12 generic | — | The `-cloud` kernel has no `CONFIG_SYNC_FILE`. Install `linux-image-amd64` **and remove the cloud one**, or grub keeps booting it |
+| Arch | 7.x | `-Unsupported` | Run `pacman -Syu` and reboot first. The installer never runs `pacman -Sy` itself, since syncing without upgrading leaves headers newer than the running kernel |
+| Anything else | — | `-Unsupported` | Untried. There is a `dnf` branch in the package logic that has never been run |
+
+Vulkan needs Mesa's Dozen driver, which is packaged on Arch, Fedora 42+ and Tumbleweed,
+and **not** on Debian or Ubuntu. Everything else works without it.
 
 ## Driver updates
 
-The copied driver files go stale when the host GPU driver updates, usually showing up as an
-`nvidia-smi` version mismatch or CUDA failing after a Windows update.
+The guest's driver files go stale when the host GPU driver updates, usually showing up as
+an `nvidia-smi` version mismatch or CUDA failing after a Windows update.
 
 ```powershell
-.\Sync-GpupDrivers.ps1              # re-stage any VM whose driver drifted
-.\Sync-GpupDrivers.ps1 -WhatIf      # report only
-.\Sync-GpupDrivers.ps1 -Register    # scheduled task, daily + at startup
+.\Sync-GpupDrivers.ps1 -User ubuntu                 # report drift
+.\Sync-GpupDrivers.ps1 -User ubuntu -Force          # update the guests that drifted
+.\Sync-GpupDrivers.ps1 -User ubuntu -Register       # scheduled task, at startup
 ```
 
-Finds VMs by their GPU partition, gets each IP over Hyper-V KVP, and compares against a
-version stamp in the guest. Reboot a VM after it re-stages.
+Finds VMs by their GPU partition and compares the DriverStore folder each guest installed
+against the one the host is running. It reports only by default: updating a running guest
+replaces libraries a live CUDA process may be using. No reboot is needed afterwards, but
+long-running GPU processes keep the libraries they already mapped, so restart those.
+
+Pass the same `-Unsupported` you used with `Enable-GpupVM.ps1`, or the guest installer will
+refuse the distro.
 
 ## Values
 
 | Script | Parameter | Default |
 |---|---|---|
-| `Build-GpupImage.ps1` | `-SshPubKey` | *(required)* |
-| | `-VmUser` | `ubuntu` |
-| | `-OutDir` | `C:\GPUP\template` |
-| `New-GpupVM.ps1` | `-Name` | *(required)* |
-| | `-MemoryGB` | `8` (static — GPU-P pins guest memory) |
-| | `-CpuCount` | `8` |
-| | `-DiskGB` | `64` |
-| | `-SwitchName` | `Default Switch` |
-| `Stage-GpupFiles.ps1` | `-VmIp` | *(required)* |
-| | `-VmUser` | `ubuntu` |
-| | `-SshKey` | `~\.ssh\id_ed25519` |
-| `setup-gpup-guest.sh` | `--vulkan` | off |
-| `Sync-GpupDrivers.ps1` | `-Register` | off |
+| `Enable-GpupVM.ps1` | `-VMName` | *(required)* |
+| | `-User` | *(required)* |
+| | `-KeyFile` | `~\.ssh\id_ed25519` |
+| | `-Ssh` | KVP discovery |
+| | `-StaticMemoryGB` | *(required only if the VM is dynamic)* |
+| | `-DisableSecureBoot` | off |
+| | `-StopVM` | off — the VM must be Off, or pass this |
+| | `-Unsupported` | off — needed for Arch and untested distros |
+| | `-NoInstallDeps` | off |
+| | `-NoReboot`, `-SkipVerify` | off |
+| `Build-GpupPayload.ps1` | `-OutDir` | *(required)* |
+| | `-InfoOnly` | report the resolved GPU and folder, then stop |
+| | `-NoArchive`, `-NoHash` | off |
+| `Sync-GpupDrivers.ps1` | `-User` | *(required)* |
+| | `-VMName` | every VM with a GPU partition |
+| | `-Ssh` | KVP discovery — needs a single `-VMName` |
+| | `-KeyFile` | `~\.ssh\id_ed25519` |
+| | `-Force` | off — report only |
+| | `-Unsupported`, `-NoInstallDeps` | off — must match `Enable-GpupVM.ps1` |
+| | `-Register`, `-Unregister` | off |
+| `install-gpup.sh` | `--unsupported`, `--no-install-deps`, `--preflight-only` | off |
+| `verify-gpup.sh` | `--trace` | off |
 
 ## Notes
 
 **`Start-VM` fails with "Insufficient system resources".** Check
-`Microsoft-Windows-Hyper-V-Worker-Admin` for event 34508 — that means group policy blocked the
-assignment, which `New-GpupVM.ps1` fixes. If it really is memory, GPU-P VMs pin their memory,
-so check commit charge rather than free RAM.
+`Microsoft-Windows-Hyper-V-Worker-Admin` for event 34508 — that means group policy blocked
+the assignment, which `Enable-GpupVM.ps1` fixes. If it really is memory, GPU-P VMs pin
+their memory, so check commit charge rather than free RAM.
 
-**CUDA segfaults in `cuInit`.** `nvcubins.bin` is missing from the driver payload; re-run
-`Stage-GpupFiles.ps1`.
+**`/dev/dxg` returns EBADF.** Three different faults produce this with identical symptoms,
+and `gpup-verify` names which one: no GPU partition attached, `pci-hyperv` not loaded, or
+`HighMemoryMappedIoSpace` below 8 GB. The last is the least obvious — the device node
+exists and vmbus channels are claimed, and everything above CUDA still fails.
 
-**`/dev/dxg` missing.** dxgkrnl is not loading at boot, or the kernel is below 6.18.
+**CUDA segfaults in `cuInit`.** `nvcubins.bin` is missing from the payload. Re-run the
+install.
 
-**OpenGL reports `llvmpipe`.** That is the CPU rasteriser — it renders correctly, so it is easy
-to miss. `setup-gpup-guest.sh` sets `GALLIUM_DRIVER=d3d12` in `/etc/profile.d/gpup.sh`; make
-sure your shell has sourced it.
+**OpenGL reports `llvmpipe`.** That is the CPU rasteriser — it renders correctly and is
+around 100× slower, so it is easy to miss. From Mesa 24.3 an empty `GALLIUM_DRIVER`
+short-circuits to llvmpipe and the d3d12 driver is never tried, so the installer sets it in
+`/etc/environment` and in systemd's `DefaultEnvironment`. `/etc/profile.d` alone is not
+enough: it is PAM-only and reaches neither services nor containers. For a container, pass
+`-e GALLIUM_DRIVER=d3d12`.
 
-**`nvidia-smi` shows 0% encoder use during an NVENC encode.** An NVML reporting gap through a
-partition, not a fallback.
+**Setting `GALLIUM_DRIVER` disables Mesa's software fallback.** If dxcore ever fails to
+initialise you get `EGL_NOT_INITIALIZED` rather than a slow-but-working desktop.
+`LIBGL_ALWAYS_SOFTWARE=1` is the escape hatch, and it only works with `GALLIUM_DRIVER`
+unset.
 
-**Vulkan is Mesa Dozen**, which is non-conformant and incomplete. Compute and offscreen work;
-expect gaps under real applications. Presentation (swapchain) is untested and would likely need
-a virtual display.
+**`nvidia-smi` shows 0% encoder use during an NVENC encode.** An NVML reporting gap through
+a partition, not a fallback.
+
+**Vulkan is Mesa Dozen**, which is non-conformant and incomplete. Compute and offscreen
+work; expect gaps under real applications. Presentation (swapchain) is untested and would
+likely need a virtual display.
+
+**The driver payload is not redistributable.** It is built from the NVIDIA driver installed
+on your own machine, for your own VMs. Do not publish it.
 
 ## Credits
 

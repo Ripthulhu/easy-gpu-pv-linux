@@ -2,21 +2,90 @@
 # Verify every GPU-P capability in the guest. Each check RUNS something and
 # checks the result - no capability is inferred from a version string.
 #
-#   ./verify-gpup.sh
+#   ./verify-gpup.sh            all checks
+#   ./verify-gpup.sh --trace    print every library path the CUDA shim requests
 #
-export LD_LIBRARY_PATH=/usr/lib/wsl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-export GALLIUM_DRIVER=d3d12 MESA_LOADER_DRIVER_OVERRIDE=d3d12
+# This script deliberately sets no environment variables. It is verifying the
+# system's configuration; exporting GALLIUM_DRIVER or LD_LIBRARY_PATH here would
+# make it pass on a host where nothing is configured.
+
 PASS=0; FAIL=0; SKIP=0
 ok(){   printf '  \033[32mPASS\033[0m  %-22s %s\n' "$1" "${2:-}"; PASS=$((PASS+1)); }
 no(){   printf '  \033[31mFAIL\033[0m  %-22s %s\n' "$1" "${2:-}"; FAIL=$((FAIL+1)); }
 skip(){ printf '  \033[33mSKIP\033[0m  %-22s %s\n' "$1" "${2:-}"; SKIP=$((SKIP+1)); }
+
+TARGET=${SUDO_USER:-$(id -un)}
+
+# GL and CUDA are checked as a normal user, which is how they are used. Do not
+# let PAM rebuild the environment: runuser skips pam_env, and Arch's su does not
+# read /etc/environment, so a correct install reports as broken. Apply it here;
+# whether services receive it is checked separately below.
+ENVPRE='set -a; [ -r /etc/environment ] && . /etc/environment; set +a;'
+asuser(){
+    if [ "$(id -u)" -eq 0 ] && [ "$TARGET" != root ]; then
+        su "$TARGET" -s /bin/bash -c "$ENVPRE $1" 2>/dev/null
+    else
+        bash -c "$ENVPRE $1" 2>/dev/null
+    fi
+}
+
+# ---- --trace --------------------------------------------------------------
+if [ "${1:-}" = "--trace" ]; then
+    T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+    cat > "$T/t.c" <<'EOF'
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <dlfcn.h>
+void *dlopen(const char *f, int fl){
+    static void *(*real)(const char*,int);
+    if(!real) real = dlsym(RTLD_NEXT, "dlopen");
+    fprintf(stderr, "  dlopen %s\n", f ? f : "(self)");
+    return real(f, fl);
+}
+EOF
+    gcc -shared -fPIC -o "$T/t.so" "$T/t.c" -ldl 2>/dev/null || {
+        echo "need gcc for --trace"; exit 1; }
+    echo "Library paths requested by the CUDA shim:"
+    LD_PRELOAD="$T/t.so" python3 -c 'import ctypes; ctypes.CDLL("libcuda.so.1").cuInit(0)' 2>&1 |
+        grep -E '^  dlopen' | sort -u
+    exit 0
+fi
 
 echo
 echo "kernel $(uname -r)   dxgkrnl $(modinfo dxgkrnl 2>/dev/null | awk '/^version/{print $2}' || echo '-')"
 echo
 
 # ---- plumbing -------------------------------------------------------------
-[[ -c /dev/dxg ]] && ok "/dev/dxg" "$(stat -c%t:%T /dev/dxg)" || no "/dev/dxg" "absent - is dxgkrnl loaded at boot?"
+# The device node exists as soon as dxgkrnl loads, whether or not the driver can
+# actually talk to the host. Opening it is the only real test; a node-exists
+# check reports PASS on a completely dead device.
+DXG=$(python3 - <<'PY'
+import os
+try:
+    os.close(os.open("/dev/dxg", os.O_RDWR)); print("OK")
+except OSError as e: print(e.errno)
+except Exception: print("NONODE")
+PY
+)
+case "$DXG" in
+    OK) ok "/dev/dxg" "opened" ;;
+    2|NONODE)
+        no "/dev/dxg" "ENOENT - dxgkrnl not loaded (modprobe dxgkrnl)" ;;
+    13) no "/dev/dxg" "EACCES - permission denied on the node" ;;
+    9)
+        # Three host-side faults produce EBADF with identical symptoms. Name
+        # which one rather than leaving the user to guess.
+        if ! grep -qls 6e382d18 /sys/bus/vmbus/devices/*/class_id 2>/dev/null; then
+            no "/dev/dxg" "EBADF - no GPU partition attached (Add-VMGpuPartitionAdapter)"
+        elif ! lsmod | grep -qw pci_hyperv; then
+            no "/dev/dxg" "EBADF - pci-hyperv not loaded (linux-modules-extra)"
+        elif dmesg 2>/dev/null | grep -q 'getiospace failed'; then
+            no "/dev/dxg" "EBADF - MMIO too small (HighMemoryMappedIoSpace >= 8GB)"
+        else
+            no "/dev/dxg" "EBADF - global VMBus channel not established"
+        fi ;;
+    *)  no "/dev/dxg" "errno $DXG" ;;
+esac
 
 if lsmod | grep -q '^dxgkrnl'; then
     n=$(ls /sys/bus/vmbus/drivers/dxgkrnl/ 2>/dev/null | grep -c '^[0-9a-f]\{8\}-')
@@ -25,16 +94,28 @@ else
     no "dxgkrnl" "not loaded"
 fi
 
-D=$(find /usr/lib/wsl/drivers -maxdepth 1 -name 'nv_dispi*' -type d 2>/dev/null | head -1)
+D=$(find -L /usr/lib/wsl/drivers -maxdepth 1 -name 'nv_dispi*' -type d 2>/dev/null | sort | tail -1)
 [[ -f "$D/nvcubins.bin" ]] && ok "nvcubins.bin" "$(du -h "$D/nvcubins.bin" 2>/dev/null | cut -f1)" \
                            || no "nvcubins.bin" "MISSING - CUDA will segfault"
 
+# ---- loader ---------------------------------------------------------------
+# ld.so.conf.d is the only thing making libdxcore/libd3d12 dlopen-able. Without
+# it OpenGL fails outright on Mesa >= 24.3 and silently drops to llvmpipe below.
+ldconfig -p 2>/dev/null | grep -q 'libdxcore\.so' \
+    && ok "loader path" "libdxcore.so visible to ld.so" \
+    || no "loader path" "libdxcore.so not in ld.so cache (/etc/ld.so.conf.d)"
+
 # ---- NVML -----------------------------------------------------------------
+# nvidia-smi prints its failures to stdout and exits 0, so "produced output" is
+# not the test - a non-empty line here is as likely to be an error as a GPU name.
 g=$(/usr/lib/wsl/lib/nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
-[[ -n "$g" ]] && ok "NVML / nvidia-smi" "$g" || no "NVML / nvidia-smi" "no GPU reported"
+case "$g" in
+    ''|*Failed*|*failed*|*Error*|*error*|*'not found'*) no "NVML / nvidia-smi" "${g:-no GPU reported}" ;;
+    *) ok "NVML / nvidia-smi" "$g" ;;
+esac
 
 # ---- CUDA -----------------------------------------------------------------
-cuda=$(python3 - <<'PY' 2>/dev/null
+cuda=$(asuser 'python3 - <<'\''PY'\''
 import ctypes
 try:
     cu=ctypes.CDLL("libcuda.so.1")
@@ -47,8 +128,7 @@ try:
     cu.cuDeviceGetName(b,256,0)
     print(f"{n.value} device(s): {b.value.decode()}")
 except Exception: pass
-PY
-)
+PY')
 [[ -n "$cuda" ]] && ok "CUDA" "$cuda" || no "CUDA" "cuInit failed or segfaulted"
 
 # ---- NVENC / NVDEC --------------------------------------------------------
@@ -67,26 +147,49 @@ else
 fi
 
 # ---- OpenGL ---------------------------------------------------------------
+# Run with whatever environment a normal login actually provides. llvmpipe is a
+# failure, not a warning: it renders correctly and is roughly 100x slower, so it
+# is the one wrong result nobody notices.
 if command -v eglinfo >/dev/null; then
-    r=$(eglinfo -B 2>/dev/null | awk -F': ' '/core profile renderer/{print $2; exit}')
+    r=$(asuser 'eglinfo -B 2>/dev/null' | awk -F': ' '/core profile renderer/{print $2; exit}')
     case "$r" in
-        *D3D12*)    ok   "OpenGL" "$r" ;;
-        *llvmpipe*) no   "OpenGL" "llvmpipe - software; GALLIUM_DRIVER=d3d12 not taking effect" ;;
-        *)          no   "OpenGL" "${r:-no renderer}" ;;
+        *D3D12*)    ok "OpenGL" "$r" ;;
+        *llvmpipe*) no "OpenGL" "llvmpipe - software. GALLIUM_DRIVER=d3d12 not reaching this user" ;;
+        *)          no "OpenGL" "${r:-no renderer - dxcore failed to initialise}" ;;
     esac
 else
     skip "OpenGL" "eglinfo not installed (mesa-utils-extra)"
 fi
 
-# ---- Vulkan ---------------------------------------------------------------
-ICD=/usr/share/vulkan/icd.d/dzn_icd.x86_64.json
-if [[ -f $ICD ]] && command -v vulkaninfo >/dev/null; then
-    v=$(VK_ICD_FILENAMES=$ICD vulkaninfo --summary 2>/dev/null | awk -F'= ' '/deviceName/{print $2; exit}')
-    [[ "$v" == *Direct3D12* ]] && ok "Vulkan (Dozen)" "$v" || no "Vulkan (Dozen)" "${v:-no device}"
+# A login shell picks GALLIUM_DRIVER up from /etc/environment, but services and
+# containers do not read it. Check the path a real workload takes.
+if command -v systemd-run >/dev/null; then
+    sv=$(systemd-run --quiet --wait --pipe --collect /usr/bin/printenv GALLIUM_DRIVER 2>/dev/null)
+    [[ "$sv" = "d3d12" ]] \
+        && ok "systemd services" "GALLIUM_DRIVER=d3d12" \
+        || no "systemd services" "unset - add DefaultEnvironment to /etc/systemd/system.conf.d"
 else
-    skip "Vulkan" "Dozen not installed (setup-gpup-guest.sh --vulkan)"
+    skip "systemd services" "systemd-run not available"
+fi
+
+# ---- Vulkan ---------------------------------------------------------------
+# Every Mesa install provides a software ICD, so "a device was found" is not the
+# question. Dozen is packaged on Arch, Fedora 42+ and Tumbleweed; not on Debian
+# or Ubuntu.
+if ! command -v vulkaninfo >/dev/null; then
+    skip "Vulkan (Dozen)" "vulkaninfo not installed"
+elif ! compgen -G '/usr/share/vulkan/icd.d/dzn_icd*.json' >/dev/null &&
+     ! compgen -G '/etc/vulkan/icd.d/dzn_icd*.json' >/dev/null; then
+    skip "Vulkan (Dozen)" "no dzn ICD - Mesa Dozen is not packaged on this distro"
+else
+    v=$(asuser 'vulkaninfo --summary 2>/dev/null' | awk -F'= ' '/deviceName/{print $2; exit}')
+    case "$v" in
+        *D3D12*|*Direct3D12*) ok "Vulkan (Dozen)" "$v" ;;
+        *llvmpipe*)           no "Vulkan (Dozen)" "llvmpipe - software; dzn ICD present but not selected" ;;
+        *)                    no "Vulkan (Dozen)" "${v:-no device}" ;;
+    esac
 fi
 
 echo
-printf '  %d passed, %d failed, %d skipped\n\n' $PASS $FAIL $SKIP
+echo "  $PASS passed, $FAIL failed, $SKIP skipped"
 [[ $FAIL -eq 0 ]]
