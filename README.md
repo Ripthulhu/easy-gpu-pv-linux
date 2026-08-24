@@ -31,7 +31,16 @@ Tested on one host: Windows 11 26200, RTX 3080 Ti, driver 32.0.16.1088.
 - An NVIDIA GPU supporting GPU-PV (check with `Get-VMHostPartitionableGpu`)
 - WSL installed on the host — `wsl --install --no-distribution` is enough. No distro
   and no running VM; three libraries are taken from the WSL package itself
-- A Generation 2 Linux VM with SSH, and a keypair with no passphrase
+- A Generation 2 Linux VM with SSH running
+- An SSH keypair with **no passphrase**, with the public key already in the guest's
+  `~/.ssh/authorized_keys`
+- A guest user that can **sudo without a password**. Everything in the guest runs over
+  SSH with no terminal, so sudo cannot prompt. Cloud images set this up already; on a VM
+  you installed by hand you probably need to grant it:
+
+  ```bash
+  echo "$USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/gpup
+  ```
 
 ## Instructions
 
@@ -42,10 +51,28 @@ downloaded a ZIP rather than cloning, Windows marks the files and blocks them:
 Get-ChildItem *.ps1 | Unblock-File
 ```
 
-Shut the VM down, then:
+You need two things: the VM's name as Hyper-V knows it, and the Linux username you log
+into that VM with. They are unrelated to each other.
 
 ```powershell
-.\Enable-GpupVM.ps1 -VMName gpu1 -User ubuntu
+Get-VM        # the Name column is what -VMName wants
+```
+
+`-VMName` is the Hyper-V name, not the guest's hostname — they are often different.
+`-User` is the account inside the guest, the one you would `ssh` as: `ubuntu` on an
+Ubuntu cloud image, `debian` on Debian's, `arch` on Arch's, or whatever you chose when
+you installed it.
+
+Shut the VM down, then, substituting your own two values:
+
+```powershell
+.\Enable-GpupVM.ps1 -VMName <vm-name> -User <linux-user>
+```
+
+So if Hyper-V lists the VM as `MediaServer` and you log into it as `dylan`:
+
+```powershell
+.\Enable-GpupVM.ps1 -VMName MediaServer -User dylan
 ```
 
 That configures the host and the VM, attaches a GPU partition, builds a driver payload
@@ -54,11 +81,12 @@ two minutes.
 
 Use `-WhatIf` first to see every change it would make and write nothing.
 
-The guest address comes from the host over Hyper-V KVP. Cloud images do not ship
-`hv-kvp-daemon`, so on those pass the address instead:
+The guest's IP address comes from the host over Hyper-V KVP, so you do not normally need
+to know it. Cloud images do not ship `hv-kvp-daemon`, and without it the script cannot
+find the guest — pass the address yourself in that case:
 
 ```powershell
-.\Enable-GpupVM.ps1 -VMName gpu1 -User ubuntu -Ssh ubuntu@192.168.1.50
+.\Enable-GpupVM.ps1 -VMName <vm-name> -User <linux-user> -Ssh <linux-user>@<guest-ip>
 ```
 
 Check it again at any time from inside the guest:
@@ -107,9 +135,9 @@ The guest's driver files go stale when the host GPU driver updates, usually show
 an `nvidia-smi` version mismatch or CUDA failing after a Windows update.
 
 ```powershell
-.\Sync-GpupDrivers.ps1 -User ubuntu                 # report drift
-.\Sync-GpupDrivers.ps1 -User ubuntu -Force          # update the guests that drifted
-.\Sync-GpupDrivers.ps1 -User ubuntu -Register       # scheduled task, at startup
+.\Sync-GpupDrivers.ps1 -User <linux-user>            # report drift
+.\Sync-GpupDrivers.ps1 -User <linux-user> -Force     # update the guests that drifted
+.\Sync-GpupDrivers.ps1 -User <linux-user> -Register  # scheduled task, at startup
 ```
 
 Finds VMs by their GPU partition and compares the DriverStore folder each guest installed
@@ -124,8 +152,8 @@ refuse the distro.
 
 | Script | Parameter | Default |
 |---|---|---|
-| `Enable-GpupVM.ps1` | `-VMName` | *(required)* |
-| | `-User` | *(required)* |
+| `Enable-GpupVM.ps1` | `-VMName` | *(required)* — the VM name from `Get-VM` |
+| | `-User` | *(required)* — the Linux account inside the guest |
 | | `-KeyFile` | `~\.ssh\id_ed25519` |
 | | `-Ssh` | KVP discovery |
 | | `-StaticMemoryGB` | *(required only if the VM is dynamic)* |
@@ -137,7 +165,7 @@ refuse the distro.
 | `Build-GpupPayload.ps1` | `-OutDir` | *(required)* |
 | | `-InfoOnly` | report the resolved GPU and folder, then stop |
 | | `-NoArchive`, `-NoHash` | off |
-| `Sync-GpupDrivers.ps1` | `-User` | *(required)* |
+| `Sync-GpupDrivers.ps1` | `-User` | *(required)* — the Linux account inside the guest |
 | | `-VMName` | every VM with a GPU partition |
 | | `-Ssh` | KVP discovery — needs a single `-VMName` |
 | | `-KeyFile` | `~\.ssh\id_ed25519` |

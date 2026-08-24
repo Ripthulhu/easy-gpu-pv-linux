@@ -88,11 +88,13 @@ function Invoke-SshVisible([string]$Target, [string]$Command) {
     } finally { $ErrorActionPreference = $prev }
 }
 
-function Test-SshUp([string]$Target) {
+function Test-SshUp([string]$Target) { Test-Remote $Target 'true' }
+
+function Test-Remote([string]$Target, [string]$Command) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $SshExe @sshArgs $Target 'true' 2>&1 | Out-Null
+        & $SshExe @sshArgs $Target $Command 2>&1 | Out-Null
         return ($LASTEXITCODE -eq 0)
     } finally { $ErrorActionPreference = $prev }
 }
@@ -276,6 +278,17 @@ for ($i = 0; $i -lt 60; $i++) {
 Write-Host ""
 if (-not $up) { Deny "cannot SSH to $target" "check the key, the user, and that sshd is running" }
 Write-Host "  ok    ssh"
+
+# Everything in the guest runs through sudo on a connection with no tty. A sudo
+# that wants a password fails halfway through with "a password is required",
+# after the VM has already been reconfigured.
+if (-not (Test-Remote $target 'sudo -n true')) {
+    Deny "$User cannot use sudo without a password on the guest" `
+         ("this runs over SSH with no terminal, so sudo cannot prompt. Grant it with:`n" +
+          "         echo '$User ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/gpup`n" +
+          "       Cloud images usually have this already.")
+}
+Write-Host "  ok    passwordless sudo"
 
 # ---------------------------------------------------------------- payload
 
