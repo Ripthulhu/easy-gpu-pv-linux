@@ -52,6 +52,9 @@ KVER=$(uname -r)
 matches() { local n; n=$(grep -c "$@" || true); [ "${n:-0}" -gt 0 ]; }
 
 has_pci_hyperv() {
+    if grep -q '^CONFIG_PCI_HYPERV=y$' "/boot/config-$(uname -r)" 2>/dev/null; then
+        return 0
+    fi
     lsmod | matches -w pci_hyperv && return 0
     modprobe pci_hyperv 2>/dev/null || true
     lsmod | matches -w pci_hyperv
