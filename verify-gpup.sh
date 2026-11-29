@@ -94,7 +94,7 @@ else
     no "dxgkrnl" "not loaded"
 fi
 
-D=$(find -L /usr/lib/wsl/drivers -maxdepth 1 -name 'nv_dispi*' -type d 2>/dev/null | sort | tail -1)
+D=/usr/lib/gpup/drivers/current
 [[ -f "$D/nvcubins.bin" ]] && ok "nvcubins.bin" "$(du -h "$D/nvcubins.bin" 2>/dev/null | cut -f1)" \
                            || no "nvcubins.bin" "MISSING - CUDA will segfault"
 
