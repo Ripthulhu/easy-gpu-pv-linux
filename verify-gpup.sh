@@ -94,8 +94,8 @@ else
     no "dxgkrnl" "not loaded"
 fi
 
-D=$(find -L /usr/lib/wsl/drivers -maxdepth 1 -name 'nv_dispi*' -type d 2>/dev/null | sort | tail -1)
-[[ -f "$D/nvcubins.bin" ]] && ok "nvcubins.bin" "$(du -h "$D/nvcubins.bin" 2>/dev/null | cut -f1)" \
+D=/usr/lib/wsl/drivers/current
+[[ -s "$D/nvcubins.bin" ]] && ok "nvcubins.bin" "$(du -h "$D/nvcubins.bin" 2>/dev/null | cut -f1)" \
                            || no "nvcubins.bin" "MISSING - CUDA will segfault"
 
 # ---- loader ---------------------------------------------------------------
@@ -108,11 +108,14 @@ ldconfig -p 2>/dev/null | grep -q 'libdxcore\.so' \
 # ---- NVML -----------------------------------------------------------------
 # nvidia-smi prints its failures to stdout and exits 0, so "produced output" is
 # not the test - a non-empty line here is as likely to be an error as a GPU name.
-g=$(/usr/lib/wsl/lib/nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
-case "$g" in
-    ''|*Failed*|*failed*|*Error*|*error*|*'not found'*) no "NVML / nvidia-smi" "${g:-no GPU reported}" ;;
-    *) ok "NVML / nvidia-smi" "$g" ;;
-esac
+smi=/usr/lib/wsl/lib/nvidia-smi
+if [[ ! -x "$smi" ]]; then
+    no "NVML / nvidia-smi" "missing or not executable - re-run Sync-GpupDrivers.ps1 with -Force"
+elif g=$("$smi" --query-gpu=index,name --format=csv,noheader 2>&1) && [[ "$g" =~ ^[0-9]+,[[:space:]]*[^[:space:]] ]]; then
+    ok "NVML / nvidia-smi" "$g"
+else
+    no "NVML / nvidia-smi" "${g:-no GPU reported}"
+fi
 
 # ---- CUDA -----------------------------------------------------------------
 cuda=$(asuser 'python3 - <<'\''PY'\''
@@ -122,24 +125,30 @@ try:
     cu.cuInit.argtypes=[ctypes.c_uint]; cu.cuInit.restype=ctypes.c_int
     if cu.cuInit(0)!=0: raise SystemExit
     n=ctypes.c_int(); cu.cuDeviceGetCount.argtypes=[ctypes.POINTER(ctypes.c_int)]
-    cu.cuDeviceGetCount(ctypes.byref(n))
+    if cu.cuDeviceGetCount(ctypes.byref(n)) != 0 or n.value < 1: raise SystemExit
     b=ctypes.create_string_buffer(256)
     cu.cuDeviceGetName.argtypes=[ctypes.c_char_p,ctypes.c_int,ctypes.c_int]
-    cu.cuDeviceGetName(b,256,0)
+    if cu.cuDeviceGetName(b,256,0) != 0 or not b.value: raise SystemExit
+    ctx=ctypes.c_void_p()
+    if cu.cuDevicePrimaryCtxRetain(ctypes.byref(ctx),0) != 0 or not ctx.value: raise SystemExit
     print(f"{n.value} device(s): {b.value.decode()}")
 except Exception: pass
 PY')
-[[ -n "$cuda" ]] && ok "CUDA" "$cuda" || no "CUDA" "cuInit failed or segfaulted"
+[[ -n "$cuda" ]] && ok "CUDA" "$cuda" || no "CUDA" "could not initialize a device and CUDA context"
 
 # ---- NVENC / NVDEC --------------------------------------------------------
 if command -v ffmpeg >/dev/null; then
-    ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=duration=1:size=640x480:rate=30 \
-           -c:v h264_nvenc -f null - >/dev/null 2>&1 && ok "NVENC h264" || no "NVENC h264"
     tmp=$(mktemp --suffix=.mp4)
-    if ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=duration=1:size=640x480:rate=30 \
+    if ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=duration=1:size=640x480:rate=30 \
               -c:v h264_nvenc "$tmp" -y >/dev/null 2>&1; then
-        ffmpeg -hide_banner -loglevel error -hwaccel cuda -i "$tmp" -f null - >/dev/null 2>&1 \
+        ok "NVENC h264"
+        # Demand GPU frames so a software decoder cannot pass this check.
+        ffmpeg -hide_banner -loglevel error -hwaccel cuda -hwaccel_output_format cuda \
+            -i "$tmp" -vf hwdownload,format=nv12 -f null - >/dev/null 2>&1 \
             && ok "NVDEC" || no "NVDEC"
+    else
+        no "NVENC h264"
+        skip "NVDEC" "no encoded sample"
     fi
     rm -f "$tmp"
 else

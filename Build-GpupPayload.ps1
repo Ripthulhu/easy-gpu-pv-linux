@@ -138,9 +138,10 @@ function Get-FileMagic([string]$Path) {
     } finally { $fs.Dispose() }
 }
 
-# ET_EXEC (2) marks a program rather than a library. Windows has no execute bit,
-# so these arrive mode 0666 and must be marked on the guest or they cannot run.
+# Windows archives lose execute bits. Driver 621.40 ships nvidia-smi as a
+# position-independent executable (ET_DYN), the same ELF type as a library.
 function Test-ElfExecutable([string]$Path) {
+    if ([IO.Path]::GetFileName($Path) -eq 'nvidia-smi') { return $true }
     $fs = [IO.File]::OpenRead($Path)
     try {
         $b = New-Object byte[] 18
@@ -270,8 +271,8 @@ Write-Host ("Selected   : {0} files, {1:N0} bytes ({2} Windows files skipped)" -
 # so nothing is stored twice.
 $links = foreach ($line in (Get-InfSection $infLines 'nv_libcuda_copyfiles')) {
     $e = ConvertFrom-CopyFilesLine $line
-    if (-not $index.ContainsKey($e.Source)) {
-        throw "[nv_libcuda_copyfiles] names source '$($e.Source)' which is not in the package."
+    if ($payload.Name -cnotcontains $e.Source) {
+        throw "[nv_libcuda_copyfiles] names source '$($e.Source)' which is missing from the Linux payload."
     }
     [pscustomobject]@{ from = "lib/$($e.Dest)"; to = "../drivers/current/$($e.Source)" }
 }

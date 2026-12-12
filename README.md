@@ -131,6 +131,10 @@ and **not** on Debian or Ubuntu. Everything else works without it.
 
 ## Driver updates
 
+This applies to VMs with a **GPU partition**. A VM with a dedicated PCI GPU
+(Discrete Device Assignment) uses its own Linux driver. Update that driver inside
+the guest. A Windows driver update for a different GPU does not require syncing it.
+
 The guest's driver files go stale when the host GPU driver updates, usually showing up as
 an `nvidia-smi` version mismatch or CUDA failing after a Windows update.
 
@@ -140,10 +144,19 @@ an `nvidia-smi` version mismatch or CUDA failing after a Windows update.
 .\Sync-GpupDrivers.ps1 -User <linux-user> -Register  # scheduled task, at startup
 ```
 
-Finds VMs by their GPU partition and compares the DriverStore folder each guest installed
-against the one the host is running. It reports only by default: updating a running guest
-replaces libraries a live CUDA process may be using. No reboot is needed afterwards, but
-long-running GPU processes keep the libraries they already mapped, so restart those.
+The script compares each guest's active DriverStore folder with the host's and checks
+for an executable `nvidia-smi` and a nonempty `nvcubins.bin`. It reports only by default.
+This catches older payloads that installed the position-independent `nvidia-smi` in
+driver 621.40 without execute permission, even if the folder already matches.
+
+Use `-VMName <vm-name>` to limit a run to one VM. Add `-Force` when GPU workloads
+can be interrupted. The script updates affected guests and runs `gpup-verify` on each.
+A failed check returns a nonzero exit code and the new files may already be active.
+Follow any reboot instruction from the installer, then restart long-running GPU
+processes so they load the new libraries.
+
+Scheduled updates retain a single `-VMName` and optional `-Ssh` override. Omit
+`-VMName` to schedule all GPU-P guests. Re-register an existing task to change its scope.
 
 Pass the same `-Unsupported` you used with `Enable-GpupVM.ps1`, or the guest installer will
 refuse the distro.

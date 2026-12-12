@@ -305,21 +305,24 @@ rm -rf "$NEW.incoming"
 cp -a "$SRC/drivers/$FOLDER" "$NEW.incoming"
 [ -f "$SRC/license.txt" ] && install -D -m 0644 "$SRC/license.txt" /usr/share/doc/gpup/license.txt
 
-# Unpack fully, then swap. Anything reading through drivers/current sees either
-# the old tree or the new one, never a half-written directory.
-rm -rf "$NEW"
-mv "$NEW.incoming" "$NEW"
-
-python3 - "$SRC/manifest.json" "$NEW" <<'PY'
-import json,sys,os,stat
+# Normalize Windows archive modes before exposing the new files to the loader.
+python3 - "$SRC/manifest.json" "$NEW.incoming" <<'PY'
+import json,sys,os
 m=json.load(open(sys.argv[1],encoding="utf-8-sig")); d=sys.argv[2]; n=0
+os.chmod(d, 0o755)
 for f in m["files"]:
-    if not f.get("exec"): continue
-    p=os.path.join(d,os.path.basename(f["path"]))
-    if os.path.exists(p):
-        os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR|stat.S_IXGRP|stat.S_IXOTH); n+=1
+    name = os.path.basename(f["path"])
+    # Older manifests misclassified the PIE build of nvidia-smi.
+    executable = f.get("exec", False) or name == "nvidia-smi"
+    os.chmod(os.path.join(d, name), 0o755 if executable else 0o644)
+    n += executable
 print("  ok    %d executables marked +x"%n)
 PY
+if [ ! -x "$NEW.incoming/nvidia-smi" ] || [ ! -s "$NEW.incoming/nvcubins.bin" ]; then
+    die "missing executable nvidia-smi or empty/missing nvcubins.bin" "rebuild the driver payload"
+fi
+rm -rf "$NEW"
+mv "$NEW.incoming" "$NEW"
 ln -sfn "$FOLDER" "$PREFIX/drivers/current.new"
 mv -T "$PREFIX/drivers/current.new" "$PREFIX/drivers/current"
 ok "drivers/current -> $FOLDER"
